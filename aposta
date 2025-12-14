@@ -1,0 +1,498 @@
+/betting-platform
+  /backend
+    /src
+      /controllers (Lógica de API: Login, Depósito)
+      /engine      (Lógica do Jogo: Crash, RNG)
+      /models      (Banco de Dados)
+      /routes      (Rotas HTTP)
+      server.js    (Entrada)
+  /frontend
+    /src
+      /components  (Botões, Gráficos)
+      /hooks       (Conexão Socket)
+      App.jsx
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const cors = require('cors');
+const crypto = require('crypto'); // Para RNG seguro
+
+const app = express();
+app.use(cors());
+
+const server = http.createServer(app);
+const io = new Server(server, {
+    cors: { origin: "*", methods: ["GET", "POST"] }
+});
+
+// --- ESTADO DO JOGO (Em memória para performance) ---
+let gameState = {
+    status: 'WAITING', // WAITING, RUNNING, CRASHED
+    multiplier:2.00,
+    crashPoint: 1,0
+    nextRoundIn: 5 // segundos
+};
+
+// --- SIMULAÇÃO DE BANCO DE DADOS ---
+let userBalance = 1000.00; // Saldo inicial fictício
+let currentBets = []; // Apostas da rodada atual
+
+// --- ALGORITMO DE RNG (Lógica do Crash) ---
+// Em produção, isso deve ser auditável e hash-based
+function generateCrashPoint() {
+    // Simplificação: Gera um numero entre 1.00 e 10.00
+    // Lógica real usaria hashes SHA256 para "Provably Fair"
+    const e = 2 ** 32;
+    const h = crypto.randomBytes(4).readUInt32LE(0);
+    if (h % 33 === 0) return 1.00; // 1 em 33 chance de crash instantâneo
+    return parseFloat(((100 * e - h) / (e - h)) / 100).toFixed(2);
+}
+
+// --- LOOP DO JOGO ---
+function startGameLoop() {
+    gameState.crashPoint = generateCrashPoint();
+    gameState.status = 'WAITING';
+    gameState.multiplier = 1.00;
+    currentBets = [];
+    
+    console.log(`Próximo Crash Point: ${gameState.crashPoint}x`); // Log secreto do servidor
+
+    // Contagem regressiva
+    let countdown = 5;
+    const countdownInterval = setInterval(() => {
+        io.emit('game-status', { status: 'WAITING', countdown });
+        countdown--;
+        if (countdown < 0) {
+            clearInterval(countdownInterval);
+            runGame();
+        }
+    }, 1000);
+}
+
+function runGame() {
+    gameState.status = 'RUNNING';
+    
+    const gameInterval = setInterval(() => {
+        // Incremento exponencial da curva
+        gameState.multiplier += 0.01 + (gameState.multiplier * 0.0008); 
+        
+        // Verifica se CRASHOU
+        if (gameState.multiplier >= gameState.crashPoint) {
+            clearInterval(gameInterval);
+            gameState.status = 'CRASHED';
+            gameState.multiplier = gameState.crashPoint;
+            io.emit('game-tick', gameState);
+            
+            // Resolve as apostas perdidas
+            io.emit('game-result', { result: 'CRASHED', final: gameState.crashPoint });
+            
+            setTimeout(startGameLoop, 3000); // Reinicia após 3 segundos
+        } else {
+            // Envia atualização para o frontend
+            io.emit('game-tick', { 
+                status: 'RUNNING', 
+                multiplier: gameState.multiplier.toFixed(2) 
+            });
+        }
+    }, 50); // Atualiza a cada 50ms (20fps)
+}
+
+// --- GERENCIAMENTO DE SOCKETS ---
+io.on('connection', (socket) => {
+    console.log('Jogador conectado:', socket.id);
+    socket.emit('balance-update', userBalance);
+
+    // Receber Aposta
+    socket.on('place-bet', (amount) => {
+        if (gameState.status !== 'WAITING') return;
+        if (userBalance < amount) return;
+
+        userBalance -= amount;
+        currentBets.push({ id: socket.id, amount, cashedOut: false });
+        socket.emit('balance-update', userBalance);
+    });
+
+    // Realizar Cash Out (Retirar aposta)
+    socket.on('cash-out', () => {
+        if (gameState.status !== 'RUNNING') return;
+        
+        const bet = currentBets.find(b => b.id === socket.id);
+        if (bet && !bet.cashedOut) {
+            bet.cashedOut = true;
+            const winAmount = bet.amount * gameState.multiplier;
+            userBalance += winAmount;
+            
+            socket.emit('balance-update', userBalance);
+            socket.emit('win-notification', winAmount);
+        }
+    });
+});
+
+// Iniciar servidor
+server.listen(3001, () => {
+    console.log('🚀 Backend rodando na porta 3001');
+    startGameLoop();
+});
+import React, { useState, useEffect } from 'react';
+import io from 'socket.io-client';
+
+const socket = io('http://localhost:3001');
+
+function App() {
+  const [status, setStatus] = useState('CONNECTING');
+  const [multiplier, setMultiplier] = useState(1.00);
+  const [balance, setBalance] = useState(0);
+  const [betAmount, setBetAmount] = useState(10);
+  const [myBet, setMyBet] = useState(null); // Se apostei nessa rodada
+  const [lastWin, setLastWin] = useState(0);
+
+  useEffect(() => {
+    socket.on('game-tick', (data) => {
+      setStatus(data.status);
+      setMultiplier(data.multiplier);
+    });
+
+    socket.on('game-status', (data) => {
+      setStatus(data.status);
+      if(data.status === 'WAITING') {
+        setMultiplier(1.00);
+        setMyBet(null); // Reseta estado da aposta para nova rodada
+        setLastWin(0);
+      }
+    });
+
+    socket.on('balance-update', (val) => setBalance(val));
+    
+    socket.on('win-notification', (amount) => {
+        setLastWin(amount);
+        setMyBet('WON');
+    });
+
+    return () => socket.off();
+  }, []);
+
+  const handleBet = () => {
+    socket.emit('place-bet', betAmount);
+    setMyBet('ACTIVE');
+  };
+
+  const handleCashOut = () => {
+    socket.emit('cash-out');
+  };
+
+  // Cores dinâmicas baseadas no estado
+  const getStatusColor = () => {
+      if (status === 'CRASHED') return 'text-red-600';
+      if (status === 'WAITING') return 'text-yellow-500';
+      return 'text-green-500';
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-900 text-white flex flex-col items-center justify-center font-mono">
+      {/* Header */}
+      <div className="absolute top-5 right-5 bg-gray-800 p-4 rounded-lg border border-gray-700">
+        <p className="text-sm text-gray-400">Saldo Disponível</p>
+        <p className="text-xl font-bold text-green-400">R$ {balance.toFixed(2)}</p>
+      </div>
+
+      {/* Área do Jogo */}
+      <div className="relative w-96 h-64 bg-gray-800 rounded-xl flex flex-col items-center justify-center border-2 border-gray-700 shadow-2xl">
+        
+        {status === 'WAITING' && (
+             <div className="text-yellow-400 animate-pulse">APOSTAS ABERTAS...</div>
+        )}
+
+        <div className={`text-6xl font-black ${getStatusColor()}`}>
+          {parseFloat(multiplier).toFixed(2)}x
+        </div>
+        
+        {status === 'CRASHED' && (
+            <div className="absolute bottom-5 text-red-500 font-bold">CRASHED!</div>
+        )}
+        
+        {lastWin > 0 && (
+            <div className="absolute top-5 text-green-400 font-bold text-xl">
+                + R$ {lastWin.toFixed(2)}
+            </div>
+        )}
+      </div>
+
+      {/* Controles */}
+      <div className="mt-8 flex gap-4 bg-gray-800 p-6 rounded-xl w-96">
+        <div className="flex flex-col gap-2 w-1/2">
+            <label className="text-xs text-gray-400">Valor da Aposta</label>
+            <input 
+                type="number" 
+                value={betAmount} 
+                onChange={(e) => setBetAmount(Number(e.target.value))}
+                className="bg-gray-700 p-2 rounded text-white"
+            />
+        </div>
+
+        <div className="w-1/2">
+            {status === 'WAITING' && myBet !== 'ACTIVE' ? (
+                <button 
+                    onClick={handleBet}
+                    className="w-full h-full bg-green-600 hover:bg-green-500 font-bold rounded shadow-lg transition"
+                >
+                    APOSTAR
+                </button>
+            ) : status === 'RUNNING' && myBet === 'ACTIVE' ? (
+                <button 
+                    onClick={handleCashOut}
+                    className="w-full h-full bg-orange-500 hover:bg-orange-400 font-bold rounded shadow-lg transition animate-bounce"
+                >
+                    RETIRAR <br/>
+                    <span className="text-xs">{(betAmount * multiplier).toFixed(2)}</span>
+                </button>
+            ) : (
+                <button disabled className="w-full h-full bg-gray-600 text-gray-400 font-bold rounded cursor-not-allowed">
+                    {myBet === 'WON' ? 'GANHOU!' : 'AGUARDE'}
+                </button>
+            )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default App;-- Habilita a extensão para gerar UUIDs (IDs únicos e seguros, melhores que números sequenciais)
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- 1. TABELA DE USUÁRIOS
+CREATE TABLE users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    username VARCHAR(50) UNIQUE NOT NULL,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    password_hash VARCHAR(255) NOT NULL, -- Nunca salve senhas em texto puro!
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    is_active BOOLEAN DEFAULT TRUE
+);
+
+-- 2. TABELA DE CARTEIRAS (Saldo)
+CREATE TABLE wallets (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    balance NUMERIC(15, 2) NOT NULL DEFAULT 0.00 CHECK (balance >= 0), -- CHECK impede saldo negativo
+    currency VARCHAR(3) DEFAULT 'BRL',
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 3. TABELA DE TRANSAÇÕES (Extrato Financeiro - Depósitos/Saques)
+-- TIPO: 'DEPOSIT', 'WITHDRAW', 'BET_PLACE', 'BET_WIN'
+CREATE TABLE transactions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID REFERENCES users(id),
+    amount NUMERIC(15, 2) NOT NULL, -- Valor positivo ou negativo
+    type VARCHAR(20) NOT NULL, 
+    status VARCHAR(20) DEFAULT 'COMPLETED', -- PENDING, COMPLETED, FAILED
+    reference_id UUID, -- Pode ser o ID da aposta ou ID do pagamento PIX
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 4. TABELA DE RODADAS DO JOGO (Histórico do Crash)
+CREATE TABLE game_rounds (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    crash_point NUMERIC(5, 2) NOT NULL, -- O multiplicador final (ex: 2.54)
+    server_seed VARCHAR(255) NOT NULL, -- Para auditoria Provably Fair
+    hash VARCHAR(255) NOT NULL, -- Para auditoria Provably Fair
+    started_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    ended_at TIMESTAMP WITH TIME ZONE
+);
+
+-- 5. TABELA DE APOSTAS
+CREATE TABLE bets (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    game_round_id UUID REFERENCES game_rounds(id),
+    user_id UUID REFERENCES users(id),
+    amount NUMERIC(15, 2) NOT NULL,
+    payout_multiplier NUMERIC(5, 2), -- Quanto o usuário retirou (NULL se perdeu)
+    profit NUMERIC(15, 2) DEFAULT 0, -- Lucro líquido
+    status VARCHAR(20) DEFAULT 'ACTIVE', -- ACTIVE, CASHED_OUT, CRASHED (Perdeu)
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ÍNDICES (Para performance quando tiver milhões de apostas)
+CREATE INDEX idx_bets_user ON bets(user_id);
+CREATE INDEX idx_transactions_user ON transactions(user_id);
+const { Pool } = require('pg');
+
+// Configure com suas credenciais do Postgres
+const pool = new Pool({
+    user: 'postgres',
+    host: 'localhost',
+    database: 'betting_db',
+    password: 'senha_secreta',
+    port: 5432,
+});
+
+// Função segura para transações financeiras
+async function transaction(callback) {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN'); // Inicia a transação
+        const result = await callback(client);
+        await client.query('COMMIT'); // Salva se tudo der certo
+        return result;
+    } catch (e) {
+        await client.query('ROLLBACK'); // Desfaz tudo se der erro
+        console.error('Erro na transação:', e);
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+
+module.exports = { pool, transaction };
+// ... imports anteriores (express, http, socket.io) ...
+const { pool, transaction } = require('./src/db');
+const { getCrashPoint, generateServerSeed } = require('./src/engine/fairness');
+const { AuthController, SECRET_KEY } = require('./src/controllers/authController');
+const jwt = require('jsonwebtoken');
+
+// ... setup do express ...
+
+// ROTAS API (HTTP)
+app.use(express.json());
+app.post('/api/register', AuthController.register);
+app.post('/api/login', AuthController.login);
+
+// --- ESTADO DO JOGO ---
+let gameState = {
+    status: 'WAITING',
+    multiplier: 1.00,
+    crashPoint: 0,
+    gameId: null, // ID do banco de dados
+    serverSeed: null // Seed atual
+};
+
+// --- LOOP DO JOGO ATUALIZADO ---
+async function startGameLoop() {
+    // 1. Preparar Provably Fair
+    gameState.serverSeed = generateServerSeed();
+    gameState.crashPoint = getCrashPoint(gameState.serverSeed, 'public_seed_padrao'); // Em prod, public seed muda diariamente
+    
+    // 2. Criar registro da rodada no Banco de Dados
+    const roundRes = await pool.query(
+        `INSERT INTO game_rounds (crash_point, server_seed, hash) VALUES ($1, $2, $3) RETURNING id`,
+        [gameState.crashPoint, gameState.serverSeed, 'hash_publico_pendente']
+    );
+    gameState.gameId = roundRes.rows[0].id;
+    gameState.status = 'WAITING';
+    gameState.multiplier = 1.00;
+    
+    console.log(`Nova Rodada ID: ${gameState.gameId} | Crash: ${gameState.crashPoint}x`);
+
+    // ... lógica de contagem regressiva igual anterior ...
+    // Quando o jogo "Crashar", atualizamos o fim da rodada no banco:
+    // await pool.query('UPDATE game_rounds SET ended_at = NOW() WHERE id = $1', [gameState.gameId]);
+}
+
+// --- SOCKET AUTENTICADO ---
+// Middleware do Socket para checar o Token JWT
+io.use((socket, next) => {
+    const token = socket.handshake.auth.token;
+    if (!token) return next(new Error("Não autorizado"));
+    
+    jwt.verify(token, SECRET_KEY, (err, decoded) => {
+        if (err) return next(new Error("Token inválido"));
+        socket.user = decoded; // Guarda o ID do usuário no socket
+        next();
+    });
+});
+
+io.on('connection', async (socket) => {
+    // Buscar saldo REAL do banco
+    const walletRes = await pool.query('SELECT balance FROM wallets WHERE user_id = $1', [socket.user.id]);
+    let userBalance = parseFloat(walletRes.rows[0].balance);
+    socket.emit('balance-update', userBalance);
+
+    socket.on('place-bet', async (amount) => {
+        if (gameState.status !== 'WAITING') return;
+        
+        // Transação Atômica: Desconta saldo e Cria Aposta
+        try {
+            await transaction(async (client) => {
+                // 1. Verifica saldo (bloqueio de linha para evitar race condition)
+                const res = await client.query('SELECT balance FROM wallets WHERE user_id = $1 FOR UPDATE', [socket.user.id]);
+                const currentBal = parseFloat(res.rows[0].balance);
+                
+                if (currentBal >= amount) {
+                    // 2. Desconta
+                    await client.query('UPDATE wallets SET balance = balance - $1 WHERE user_id = $2', [amount, socket.user.id]);
+                    // 3. Registra Aposta
+                    await client.query(
+                        `INSERT INTO bets (game_round_id, user_id, amount, status) VALUES ($1, $2, $3, 'ACTIVE')`,
+                        [gameState.gameId, socket.user.id, amount]
+                    );
+                    
+                    userBalance -= amount;
+                    socket.emit('balance-update', userBalance);
+                }
+            });
+        } catch (err) {
+            console.error("Erro ao apostar:", err);
+            socket.emit('error', 'Falha ao processar aposta');
+        }
+    });
+
+    socket.on('cash-out', async () => {
+        if (gameState.status !== 'RUNNING') return;
+        
+        try {
+            await transaction(async (client) => {
+                // Busca a aposta ativa deste usuário nesta rodada
+                const betRes = await client.query(
+                    `SELECT * FROM bets WHERE game_round_id = $1 AND user_id = $2 AND status = 'ACTIVE' FOR UPDATE`,
+                    [gameState.gameId, socket.user.id]
+                );
+
+                if (betRes.rows.length > 0) {
+                    const bet = betRes.rows[0];
+                    const currentMultiplier = gameState.multiplier;
+                    const winAmount = parseFloat(bet.amount) * currentMultiplier;
+                    const profit = winAmount - parseFloat(bet.amount);
+
+                    // Atualiza aposta e devolve dinheiro
+                    await client.query(
+                        `UPDATE bets SET status = 'CASHED_OUT', payout_multiplier = $1, profit = $2 WHERE id = $3`,
+                        [currentMultiplier, profit, bet.id]
+                    );
+                    await client.query(
+                        `UPDATE wallets SET balance = balance + $1 WHERE user_id = $2`,
+                        [winAmount, socket.user.id]
+                    );
+
+                    userBalance += winAmount;
+                    socket.emit('balance-update', userBalance);
+                    socket.emit('win-notification', winAmount);
+                }
+            });
+        } catch (err) {
+            console.error("Erro no cashout:", err);
+        }
+    });
+});
+const crypto = require('crypto');
+
+// Gera o ponto de Crash baseado em um Hash (Determinístico)
+function getCrashPoint(serverSeed, publicSeed) {
+    // Combina a semente do servidor (secreta) com a pública
+    const hash = crypto.createHmac('sha256', serverSeed).update(publicSeed).digest('hex');
+
+    // Pega os primeiros 13 caracteres do hash hexadecimal (52 bits)
+    // Isso é padrão da indústria (usado na Blaze/Stake)
+    const h = parseInt(hash.slice(0, 13 / 4 * 4), 16); // parse hex
+    const e = Math.pow(2, 52); // 2^52
+
+    // Fórmula Matemática do Crash
+    const result = Math.floor((100 * e - h) / (e - h));
+    const finalResult = Math.max(100, result) / 100;
+
+    return finalResult;
+}
+
+// Gera uma semente aleatória para o servidor (Deve ser gerada ANTES do jogo começar)
+function generateServerSeed() {
+    return crypto.randomBytes(32).toString('hex')
+}}
